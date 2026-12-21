@@ -1,0 +1,101 @@
+{
+  "agents" : [
+    {
+      "bundleId" : "com.tk4me.workbench",
+      "name" : "T3 (Token4Me)"
+    },
+    {
+      "bundleId" : "com.openai.codex",
+      "name" : "Codex"
+    },
+    {
+      "bundleId" : "com.google.antigravity",
+      "name" : "Antigravity"
+    }
+  ],
+  "bindings" : [
+    {
+      "action" : "enter",
+      "hidSrc" : "0x700000066",
+      "id" : "power",
+      "label" : "电源键"
+    },
+    {
+      "action" : "doubao_fn",
+      "hidSrc" : "0x70000003E",
+      "id" : "voice",
+      "label" : "语音键"
+    },
+    {
+      "action" : "mouse_up",
+      "hidSrc" : "0x700000052",
+      "id" : "up",
+      "label" : "方向 上"
+    },
+    {
+      "action" : "mouse_down",
+      "hidSrc" : "0x700000051",
+      "id" : "down",
+      "label" : "方向 下"
+    },
+    {
+      "action" : "mouse_left",
+      "hidSrc" : "0x700000050",
+      "id" : "left",
+      "label" : "方向 左"
+    },
+    {
+      "action" : "mouse_right",
+      "hidSrc" : "0x70000004F",
+      "id" : "right",
+      "label" : "方向 右"
+    },
+    {
+      "action" : "left_click",
+      "hidSrc" : "0x700000028",
+      "id" : "ok",
+      "label" : "中间确认键"
+    },
+    {
+      "action" : "clear_input",
+      "hidSrc" : "0x7000000F1",
+      "id" : "back",
+      "label" : "返回键"
+    },
+    {
+      "action" : "show_desktop",
+      "hidSrc" : "0x70000004A",
+      "id" : "home",
+      "label" : "主页键"
+    },
+    {
+      "action" : "tab_enter",
+      "hidSrc" : "0x700000065",
+      "id" : "menu",
+      "label" : "菜单键"
+    },
+    {
+      "action" : "vol_up",
+      "hidSrc" : "0x700000080",
+      "id" : "vol_up",
+      "label" : "音量 +"
+    },
+    {
+      "action" : "vol_down",
+      "hidSrc" : "0x700000081",
+      "id" : "vol_down",
+      "label" : "音量 −"
+    },
+    {
+      "action" : "agent_next",
+      "hidSrc" : "0x700000035",
+      "id" : "tv",
+      "label" : "TV 键"
+    }
+  ],
+  "mouseAccelPerSec" : 12,
+  "mouseBaseSpeed" : 2.2,
+  "mouseMaxSpeed" : 27,
+  "productId" : 12984,
+  "vendorId" : 10007
+}

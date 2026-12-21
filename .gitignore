@@ -1,0 +1,4 @@
+.DS_Store
+helper.log
+captured-keys.jsonl
+dist/

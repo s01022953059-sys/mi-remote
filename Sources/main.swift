@@ -1,0 +1,866 @@
+import Cocoa
+import IOKit
+import IOKit.hid
+import ApplicationServices
+import Network
+
+// MARK: - Config Models
+
+struct AgentTarget: Codable {
+    var name: String
+    var bundleId: String
+}
+
+struct ButtonBinding: Codable {
+    var id: String
+    var label: String
+    var hidSrc: String // e.g. "0x700000052" or ""
+    var action: String // doubao_fn, doubao_ropt, mouse_up/down/left/right, left_click, enter, escape, agent_next, agent_prev, doubao_polish, undo, clear_input, keep, disable
+}
+
+struct RemoteConfig: Codable {
+    var vendorId: Int
+    var productId: Int
+    var bindings: [ButtonBinding]
+    var agents: [AgentTarget]
+    var mouseBaseSpeed: Double
+    var mouseMaxSpeed: Double
+    var mouseAccelPerSec: Double
+}
+
+func defaultConfig() -> RemoteConfig {
+    return RemoteConfig(
+        vendorId: 0x2717,
+        productId: 0x32b8,
+        bindings: [
+            ButtonBinding(id: "power",    label: "电源键",     hidSrc: "", action: "agent_next"),
+            ButtonBinding(id: "voice",    label: "语音键",     hidSrc: "", action: "doubao_fn"),
+            ButtonBinding(id: "up",       label: "方向 上",    hidSrc: "", action: "mouse_up"),
+            ButtonBinding(id: "down",     label: "方向 下",    hidSrc: "", action: "mouse_down"),
+            ButtonBinding(id: "left",     label: "方向 左",    hidSrc: "", action: "mouse_left"),
+            ButtonBinding(id: "right",    label: "方向 右",    hidSrc: "", action: "mouse_right"),
+            ButtonBinding(id: "ok",       label: "中间确认键", hidSrc: "", action: "left_click"),
+            ButtonBinding(id: "back",     label: "返回键",     hidSrc: "", action: "escape"),
+            ButtonBinding(id: "home",     label: "主页键",     hidSrc: "", action: "enter"),
+            ButtonBinding(id: "menu",     label: "菜单键",     hidSrc: "", action: "doubao_polish"),
+            ButtonBinding(id: "vol_up",   label: "音量 +",     hidSrc: "", action: "keep"),
+            ButtonBinding(id: "vol_down", label: "音量 −",     hidSrc: "", action: "keep"),
+            ButtonBinding(id: "tv",       label: "TV 键",      hidSrc: "", action: "agent_prev")
+        ],
+        agents: [
+            AgentTarget(name: "T3 (Token4Me)", bundleId: "com.tk4me.workbench"),
+            AgentTarget(name: "Codex",         bundleId: "com.openai.codex"),
+            AgentTarget(name: "Antigravity",   bundleId: "com.google.antigravity")
+        ],
+        mouseBaseSpeed: 7.0,
+        mouseMaxSpeed: 26.0,
+        mouseAccelPerSec: 32.0
+    )
+}
+
+// Available high F-key slots (USB HID 0x07 -> macOS virtual keyCode)
+let fkeySlots: [(hidDst: UInt64, keyCode: Int64)] = [
+    (0x700000068, 105), // F13
+    (0x700000069, 107), // F14
+    (0x70000006A, 113), // F15
+    (0x70000006B, 106), // F16
+    (0x70000006C, 64),  // F17
+    (0x70000006D, 79),  // F18
+    (0x70000006E, 80),  // F19
+    (0x70000006F, 90),  // F20
+    (0x700000081, 122), // fallback unused slots if >8 tap actions
+]
+
+let baseDir = "/Users/baggio/Projects/mi-remote"
+let configPath = "\(baseDir)/config.json"
+let webIndexPath = "\(baseDir)/web/index.html"
+let serverPort: UInt16 = 18799
+
+func parseHex(_ s: String) -> UInt64? {
+    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    if clean.isEmpty { return nil }
+    if clean.hasPrefix("0x") || clean.hasPrefix("0X") {
+        return UInt64(clean.dropFirst(2), radix: 16)
+    }
+    return UInt64(clean)
+}
+
+// MARK: - Floating HUD Toast
+
+class ToastHUD {
+    static let shared = ToastHUD()
+    private var panel: NSPanel?
+    private var label: NSTextField?
+    private var hideTimer: Timer?
+
+    func show(_ text: String, duration: TimeInterval = 1.4) {
+        DispatchQueue.main.async {
+            if self.panel == nil {
+                let p = NSPanel(
+                    contentRect: NSRect(x: 0, y: 0, width: 280, height: 54),
+                    styleMask: [.nonactivatingPanel, .borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                p.level = .floating
+                p.isOpaque = false
+                p.backgroundColor = .clear
+                p.ignoresMouseEvents = true
+                p.collectionBehavior = [.canJoinAllSpaces, .transient]
+
+                let v = NSVisualEffectView(frame: p.contentView!.bounds)
+                v.autoresizingMask = [.width, .height]
+                v.material = .hudWindow
+                v.state = .active
+                v.wantsLayer = true
+                v.layer?.cornerRadius = 14
+                v.layer?.masksToBounds = true
+                p.contentView?.addSubview(v)
+
+                let tf = NSTextField(labelWithString: "")
+                tf.font = NSFont.systemFont(ofSize: 18, weight: .semibold)
+                tf.textColor = .white
+                tf.alignment = .center
+                tf.frame = NSRect(x: 16, y: 14, width: 248, height: 26)
+                tf.autoresizingMask = [.width, .minYMargin, .maxYMargin]
+                v.addSubview(tf)
+
+                self.panel = p
+                self.label = tf
+            }
+
+            self.label?.stringValue = text
+            if let screen = NSScreen.main, let p = self.panel {
+                let f = screen.visibleFrame
+                let w: CGFloat = max(240, min(420, CGFloat(text.count) * 16 + 64))
+                p.setFrame(NSRect(x: f.midX - w/2, y: f.minY + 90, width: w, height: 54), display: true)
+                p.orderFrontRegardless()
+            }
+
+            self.hideTimer?.invalidate()
+            self.hideTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { _ in
+                self.panel?.orderOut(nil)
+            }
+        }
+    }
+}
+
+// MARK: - Local HTTP + SSE Server
+
+class LocalWebServer {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "mi-remote.web")
+    private var sseClients: [ObjectIdentifier: NWConnection] = [:]
+    weak var controller: MiRemoteApp?
+
+    func start() {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: serverPort)!)
+        do {
+            let l = try NWListener(using: params)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handleConnection(conn)
+            }
+            l.start(queue: queue)
+            self.listener = l
+        } catch {
+            NSLog("LocalWebServer start error: \(error)")
+        }
+    }
+
+    func broadcastSSE(_ event: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: event),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let msg = "data: \(json)\n\n".data(using: .utf8)!
+        queue.async {
+            for (id, conn) in self.sseClients {
+                conn.send(content: msg, completion: .contentProcessed { err in
+                    if err != nil {
+                        self.sseClients.removeValue(forKey: id)
+                        conn.cancel()
+                    }
+                })
+            }
+        }
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveHTTP(conn, buffer: Data())
+    }
+
+    private func receiveHTTP(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if error != nil { conn.cancel(); return }
+            var buf = buffer
+            if let data = data { buf.append(data) }
+
+            if let headerRange = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = buf.subdata(in: 0..<headerRange.lowerBound)
+                let bodyData = buf.subdata(in: headerRange.upperBound..<buf.count)
+                let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+                let lines = headerStr.components(separatedBy: "\r\n")
+                let firstLine = lines.first?.components(separatedBy: " ") ?? []
+                let method = firstLine.count > 0 ? firstLine[0] : "GET"
+                let path = firstLine.count > 1 ? firstLine[1] : "/"
+
+                var contentLength = 0
+                for line in lines.dropFirst() {
+                    let lower = line.lowercased()
+                    if lower.hasPrefix("content-length:") {
+                        contentLength = Int(lower.replacingOccurrences(of: "content-length:", with: "").trimmingCharacters(in: .whitespaces)) ?? 0
+                    }
+                }
+
+                if bodyData.count < contentLength && !isComplete {
+                    self.receiveHTTP(conn, buffer: buf)
+                    return
+                }
+                self.route(conn: conn, method: method, path: path, body: bodyData)
+            } else if !isComplete {
+                self.receiveHTTP(conn, buffer: buf)
+            } else {
+                conn.cancel()
+            }
+        }
+    }
+
+    private func sendResponse(_ conn: NWConnection, status: String = "200 OK", contentType: String = "application/json; charset=utf-8", body: Data) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        var resp = Data(header.utf8)
+        resp.append(body)
+        conn.send(content: resp, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private func route(conn: NWConnection, method: String, path: String, body: Data) {
+        if method == "GET" && (path == "/" || path.hasPrefix("/?")) {
+            if let html = FileManager.default.contents(atPath: webIndexPath) {
+                sendResponse(conn, contentType: "text/html; charset=utf-8", body: html)
+            } else {
+                sendResponse(conn, status: "404 Not Found", contentType: "text/plain", body: Data("index.html missing".utf8))
+            }
+            return
+        }
+
+        if method == "GET" && path == "/events" {
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+            let id = ObjectIdentifier(conn)
+            self.sseClients[id] = conn
+            conn.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state { self?.sseClients.removeValue(forKey: id) }
+                if case .failed = state { self?.sseClients.removeValue(forKey: id) }
+            }
+            conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in
+                if let ctrl = self.controller {
+                    DispatchQueue.main.async {
+                        self.broadcastSSE(["type": "state", "state": ctrl.stateDict()])
+                    }
+                }
+            })
+            return
+        }
+
+        guard let ctrl = self.controller else {
+            sendResponse(conn, status: "500 Internal Server Error", body: Data("{}".utf8))
+            return
+        }
+
+        if method == "GET" && path == "/api/state" {
+            DispatchQueue.main.async {
+                let data = (try? JSONSerialization.data(withJSONObject: ctrl.stateDict())) ?? Data("{}".utf8)
+                self.sendResponse(conn, body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/mode" {
+            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let mode = obj["mode"] as? String {
+                DispatchQueue.main.async {
+                    ctrl.setMode(mode)
+                    let data = (try? JSONSerialization.data(withJSONObject: ctrl.stateDict())) ?? Data("{}".utf8)
+                    self.sendResponse(conn, body: data)
+                }
+                return
+            }
+        }
+
+        if method == "POST" && path == "/api/config" {
+            if let decoded = try? JSONDecoder().decode(RemoteConfig.self, from: body) {
+                DispatchQueue.main.async {
+                    ctrl.updateConfig(decoded)
+                    let data = (try? JSONSerialization.data(withJSONObject: ctrl.stateDict())) ?? Data("{}".utf8)
+                    self.sendResponse(conn, body: data)
+                }
+                return
+            } else {
+                sendResponse(conn, status: "400 Bad Request", body: Data("{\"error\":\"invalid config\"}".utf8))
+                return
+            }
+        }
+
+        if method == "POST" && path == "/api/open-privacy" {
+            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let pane = obj["pane"] as? String {
+                DispatchQueue.main.async {
+                    let urlStr = (pane == "accessibility")
+                        ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                        : "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+                    if let url = URL(string: urlStr) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+            sendResponse(conn, body: Data("{\"ok\":true}".utf8))
+            return
+        }
+
+        if method == "POST" && path == "/api/test-agent" {
+            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let delta = obj["delta"] as? Int {
+                DispatchQueue.main.async { ctrl.switchAgent(delta: delta) }
+            }
+            sendResponse(conn, body: Data("{\"ok\":true}".utf8))
+            return
+        }
+
+        sendResponse(conn, status: "404 Not Found", body: Data("{\"error\":\"not found\"}".utf8))
+    }
+}
+
+// MARK: - Main Controller
+
+class MiRemoteApp: NSObject, NSApplicationDelegate {
+    var statusItem: NSStatusItem!
+    var statusMenuItem: NSMenuItem!
+    var modeMenuItem: NSMenuItem!
+    var config: RemoteConfig = defaultConfig()
+    var mode: String = "calibrate" // "calibrate" or "active"
+
+    let webServer = LocalWebServer()
+    var hidManager: IOHIDManager?
+    var connectedDevices: Set<IOHIDDevice> = []
+    var reportBuffers: [IOHIDDevice: UnsafeMutablePointer<UInt8>] = [:]
+
+    var eventTap: CFMachPort?
+    var activeKeyCodeToAction: [Int64: String] = [:]
+    var heldDirs: Set<String> = []
+    var dirHoldStart: Date?
+    var mouseTimer: Timer?
+    var lastAgentIndex: Int = -1
+    var permPollTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        loadConfig()
+        // If at least one binding already has a captured hidSrc and not explicitly --calibrate, start active
+        let hasCaptured = config.bindings.contains { !$0.hidSrc.isEmpty }
+        if hasCaptured && !CommandLine.arguments.contains("--calibrate") {
+            mode = "active"
+        } else {
+            mode = "calibrate"
+        }
+
+        setupStatusBar()
+        webServer.controller = self
+        webServer.start()
+
+        setupHIDManager()
+        setupEventTap()
+        setupMouseTimer()
+        applyModeSideEffects()
+        setupWakeObserver()
+
+        // Poll permission changes every 2s so the webpage updates automatically after user checks the box
+        permPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if self.eventTap == nil && AXIsProcessTrusted() {
+                self.setupEventTap()
+            }
+            if self.hidManager == nil && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted {
+                self.setupHIDManager()
+            }
+            self.webServer.broadcastSSE(["type": "state", "state": self.stateDict()])
+        }
+
+        if CommandLine.arguments.contains("--open-ui") {
+            openWebUI()
+        }
+    }
+
+    func loadConfig() {
+        if let data = FileManager.default.contents(atPath: configPath),
+           let decoded = try? JSONDecoder().decode(RemoteConfig.self, from: data) {
+            config = decoded
+        } else {
+            config = defaultConfig()
+            saveConfigToDisk()
+        }
+    }
+
+    func saveConfigToDisk() {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(config) {
+            try? data.write(to: URL(fileURLWithPath: configPath))
+        }
+    }
+
+    func updateConfig(_ newCfg: RemoteConfig) {
+        config = newCfg
+        saveConfigToDisk()
+        applyModeSideEffects()
+        webServer.broadcastSSE(["type": "state", "state": stateDict()])
+    }
+
+    func setMode(_ newMode: String) {
+        mode = (newMode == "active") ? "active" : "calibrate"
+        modeMenuItem?.title = (mode == "active") ? "当前模式：工作模式 ✓" : "当前模式：按键标定模式"
+        applyModeSideEffects()
+        webServer.broadcastSSE(["type": "state", "state": stateDict()])
+    }
+
+    func stateDict() -> [String: Any] {
+        let cfgObj = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(config))) ?? [:]
+        return [
+            "connected": !connectedDevices.isEmpty,
+            "inputMonitoring": IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
+            "accessibility": AXIsProcessTrusted(),
+            "mode": mode,
+            "config": cfgObj
+        ]
+    }
+
+    func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "🎮"
+        let menu = NSMenu()
+        statusMenuItem = NSMenuItem(title: "小米遥控器：等待连接…", action: nil, keyEquivalent: "")
+        menu.addItem(statusMenuItem)
+        modeMenuItem = NSMenuItem(title: mode == "active" ? "当前模式：工作模式 ✓" : "当前模式：按键标定模式", action: nil, keyEquivalent: "")
+        menu.addItem(modeMenuItem)
+        menu.addItem(.separator())
+
+        let uiItem = NSMenuItem(title: "打开网页控制台…", action: #selector(openWebUI), keyEquivalent: "o")
+        uiItem.target = self
+        menu.addItem(uiItem)
+
+        let quitItem = NSMenuItem(title: "退出 MiRemoteHelper", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        statusItem.menu = menu
+    }
+
+    @objc func openWebUI() {
+        if let url = URL(string: "http://127.0.0.1:\(serverPort)/") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func quitApp() {
+        clearHidutilMapping()
+        NSApp.terminate(nil)
+    }
+
+    func setupWakeObserver() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                self?.applyModeSideEffects()
+            }
+        }
+    }
+
+    // MARK: - hidutil Per-Device Mapping
+
+    func applyModeSideEffects() {
+        heldDirs.removeAll()
+        dirHoldStart = nil
+        if mode == "calibrate" {
+            activeKeyCodeToAction = [:]
+            // Keep Power key (0x700000066) blocked from sleeping the Mac even in calibrate mode
+            runHidutil(pairs: [["HIDKeyboardModifierMappingSrc": 0x700000066, "HIDKeyboardModifierMappingDst": 0x70000006C]])
+            return
+        }
+
+        var pairs: [[String: UInt64]] = []
+        var tapMap: [Int64: String] = [:]
+        var slotIdx = 0
+
+        for b in config.bindings {
+            guard let src = parseHex(b.hidSrc) else { continue }
+            switch b.action {
+            case "doubao_fn":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0xFF00000003])
+            case "doubao_ropt":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x7000000E6])
+            case "enter":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x700000028])
+            case "escape":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x700000029])
+            case "tab":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x70000002B])
+            case "vol_up":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0xC000000E9])
+            case "vol_down":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0xC000000EA])
+            case "disable":
+                pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x700000000])
+            case "keep":
+                break
+            default:
+                // Keys above 0x7000000E7 (e.g. Xiaomi Back 0x7000000F1) are dropped by AppleUserHIDEventDriver,
+                // so we handle them directly in onInputValue instead of consuming an F-key slot.
+                if src > 0x7000000E7 && src < 0x800000000 {
+                    break
+                }
+                // CGEventTap-handled action -> assign a unique F-key slot
+                if slotIdx < fkeySlots.count {
+                    let slot = fkeySlots[slotIdx]
+                    slotIdx += 1
+                    pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": slot.hidDst])
+                    tapMap[slot.keyCode] = b.action
+                }
+            }
+        }
+
+        activeKeyCodeToAction = tapMap
+        runHidutil(pairs: pairs)
+    }
+
+    func clearHidutilMapping() {
+        runHidutil(pairs: [])
+    }
+
+    func runHidutil(pairs: [[String: UInt64]]) {
+        let matchDict: [String: Any] = ["VendorID": config.vendorId, "ProductID": config.productId]
+        let propDict: [String: Any] = ["UserKeyMapping": pairs]
+        guard let matchData = try? JSONSerialization.data(withJSONObject: matchDict),
+              let propData = try? JSONSerialization.data(withJSONObject: propDict),
+              let matchStr = String(data: matchData, encoding: .utf8),
+              let propStr = String(data: propData, encoding: .utf8) else { return }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
+        proc.arguments = ["property", "--matching", matchStr, "--set", propStr]
+        try? proc.run()
+    }
+
+    // MARK: - IOHIDManager
+
+    func setupHIDManager() {
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+            IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        }
+        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let match: [String: Any] = [
+            kIOHIDVendorIDKey as String: config.vendorId,
+            kIOHIDProductIDKey as String: config.productId
+        ]
+        IOHIDManagerSetDeviceMatching(mgr, match as CFDictionary)
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+
+        IOHIDManagerRegisterDeviceMatchingCallback(mgr, { context, _, _, device in
+            guard let context = context else { return }
+            Unmanaged<MiRemoteApp>.fromOpaque(context).takeUnretainedValue().onDeviceConnected(device)
+        }, ctx)
+
+        IOHIDManagerRegisterDeviceRemovalCallback(mgr, { context, _, _, device in
+            guard let context = context else { return }
+            Unmanaged<MiRemoteApp>.fromOpaque(context).takeUnretainedValue().onDeviceRemoved(device)
+        }, ctx)
+
+        IOHIDManagerRegisterInputValueCallback(mgr, { context, _, _, value in
+            guard let context = context else { return }
+            Unmanaged<MiRemoteApp>.fromOpaque(context).takeUnretainedValue().onInputValue(value)
+        }, ctx)
+
+        IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        let ret = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        if ret == kIOReturnSuccess {
+            hidManager = mgr
+        }
+    }
+
+    func onDeviceConnected(_ device: IOHIDDevice) {
+        connectedDevices.insert(device)
+        DispatchQueue.main.async {
+            self.statusMenuItem.title = "小米遥控器：已连接 ✓"
+            self.webServer.broadcastSSE(["type": "state", "state": self.stateDict()])
+            if self.mode == "active" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.applyModeSideEffects() }
+            }
+        }
+    }
+
+    func onDeviceRemoved(_ device: IOHIDDevice) {
+        connectedDevices.remove(device)
+        if let buf = reportBuffers.removeValue(forKey: device) { buf.deallocate() }
+        DispatchQueue.main.async {
+            self.statusMenuItem.title = self.connectedDevices.isEmpty ? "小米遥控器：未连接" : "小米遥控器：已连接 ✓"
+            self.webServer.broadcastSSE(["type": "state", "state": self.stateDict()])
+        }
+    }
+
+    func onInputValue(_ value: IOHIDValue) {
+        let elem = IOHIDValueGetElement(value)
+        let page = IOHIDElementGetUsagePage(elem)
+        let usage = IOHIDElementGetUsage(elem)
+        let intVal = IOHIDValueGetIntegerValue(value)
+        if page == 0 || usage == 0 || usage == 0xffffffff || page == 0xFF00 { return }
+        let hidCode = (UInt64(page) << 32) | UInt64(usage)
+        let hidStr = String(format: "0x%llX", hidCode)
+        let matched = config.bindings.first { $0.hidSrc.caseInsensitiveCompare(hidStr) == .orderedSame }
+        webServer.broadcastSSE([
+            "type": "key",
+            "state": intVal != 0 ? "down" : "up",
+            "page": String(format: "0x%X", page),
+            "usage": String(format: "0x%X", usage),
+            "hid": hidStr,
+            "buttonId": matched?.id ?? "",
+            "buttonLabel": matched?.label ?? "",
+            "action": matched?.action ?? ""
+        ])
+
+        // Directly execute actions for non-standard Keyboard usages > 0xE7 (e.g. Xiaomi Back 0x7000000F1)
+        if mode == "active", intVal != 0, page == 0x07, usage > 0xE7, let action = matched?.action {
+            DispatchQueue.main.async {
+                self.executeDirectAction(action)
+            }
+        }
+    }
+
+    func executeDirectAction(_ action: String) {
+        switch action {
+        case "clear_input":   sendClearInput()
+        case "undo":          sendCmdKey(keyCode: 6)
+        case "escape":        sendPlainKey(keyCode: 53)
+        case "enter":         sendPlainKey(keyCode: 36)
+        case "tab":           sendPlainKey(keyCode: 48)
+        case "tab_enter":     sendTabEnter()
+        case "doubao_polish": sendOptionTilde()
+        case "agent_next":    switchAgent(delta: 1)
+        case "agent_prev":    switchAgent(delta: -1)
+        case "show_desktop":  triggerShowDesktop()
+        default: break
+        }
+    }
+
+    // MARK: - CGEventTap
+
+    func setupEventTap() {
+        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(mask),
+            callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
+                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+                return Unmanaged<MiRemoteApp>.fromOpaque(refcon).takeUnretainedValue().handleCGEvent(type: type, event: event)
+            },
+            userInfo: ctx
+        ) else { return }
+        eventTap = tap
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    func handleCGEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+        guard mode == "active" else { return Unmanaged.passUnretained(event) }
+
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        guard let action = activeKeyCodeToAction[keyCode] else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let isDown = (type == .keyDown)
+        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        switch action {
+        case "mouse_up", "mouse_down", "mouse_left", "mouse_right":
+            if isDown {
+                if heldDirs.isEmpty { dirHoldStart = Date() }
+                heldDirs.insert(action)
+            } else {
+                heldDirs.remove(action)
+                if heldDirs.isEmpty { dirHoldStart = nil }
+            }
+            return nil
+        case "agent_next":
+            if isDown && !isAutoRepeat { switchAgent(delta: 1) }
+            return nil
+        case "agent_prev":
+            if isDown && !isAutoRepeat { switchAgent(delta: -1) }
+            return nil
+        case "doubao_polish":
+            if isDown && !isAutoRepeat { sendOptionTilde() }
+            return nil
+        case "left_click":
+            if isDown && !isAutoRepeat { sendMouseClick(down: true) }
+            else if !isDown { sendMouseClick(down: false) }
+            return nil
+        case "undo":
+            if isDown && !isAutoRepeat { sendCmdKey(keyCode: 6) }
+            return nil
+        case "clear_input":
+            if isDown && !isAutoRepeat { sendClearInput() }
+            return nil
+        case "tab_enter":
+            if isDown && !isAutoRepeat { sendTabEnter() }
+            return nil
+        case "show_desktop":
+            if isDown && !isAutoRepeat { triggerShowDesktop() }
+            return nil
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    // MARK: - Mouse Control
+
+    func setupMouseTimer() {
+        mouseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.tickMouse()
+        }
+    }
+
+    func tickMouse() {
+        guard !heldDirs.isEmpty else { return }
+        let elapsed = Date().timeIntervalSince(dirHoldStart ?? Date())
+        let speed = min(config.mouseMaxSpeed, config.mouseBaseSpeed + elapsed * config.mouseAccelPerSec)
+        var dx: CGFloat = 0, dy: CGFloat = 0
+        if heldDirs.contains("mouse_left")  { dx -= CGFloat(speed) }
+        if heldDirs.contains("mouse_right") { dx += CGFloat(speed) }
+        if heldDirs.contains("mouse_up")    { dy -= CGFloat(speed) }
+        if heldDirs.contains("mouse_down")  { dy += CGFloat(speed) }
+        if dx == 0 && dy == 0 { return }
+
+        guard let cur = CGEvent(source: nil)?.location else { return }
+        var nx = cur.x + dx, ny = cur.y + dy
+        let screens = NSScreen.screens
+        if !screens.isEmpty {
+            let primaryH = screens[0].frame.height
+            var rect = CGRect.null
+            for s in screens {
+                let f = s.frame
+                rect = rect.union(CGRect(x: f.origin.x, y: primaryH - f.origin.y - f.height, width: f.width, height: f.height))
+            }
+            nx = max(rect.minX, min(rect.maxX - 1, nx))
+            ny = max(rect.minY, min(rect.maxY - 1, ny))
+        }
+        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: nx, y: ny), mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+    }
+
+    func sendMouseClick(down: Bool) {
+        guard let cur = CGEvent(source: nil)?.location else { return }
+        let type: CGEventType = down ? .leftMouseDown : .leftMouseUp
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: cur, mouseButton: .left) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    // MARK: - Agent Switching & Key Synthesis
+
+    func switchAgent(delta: Int) {
+        let targets = config.agents
+        guard !targets.isEmpty else { return }
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        var idx = targets.firstIndex(where: { $0.bundleId == frontBundle }) ?? lastAgentIndex
+        idx = (idx < 0) ? (delta > 0 ? 0 : targets.count - 1) : (idx + delta + targets.count) % targets.count
+        lastAgentIndex = idx
+
+        let target = targets[idx]
+        if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == target.bundleId }) {
+            running.unhide()
+            running.activate(options: [.activateAllWindows])
+            ToastHUD.shared.show("切换到 \(target.name)")
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target.bundleId) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            ToastHUD.shared.show("启动 \(target.name)")
+        } else {
+            ToastHUD.shared.show("未找到 \(target.name)")
+        }
+        webServer.broadcastSSE(["type": "action", "text": "切换 Agent → \(target.name)"])
+    }
+
+    func sendOptionTilde() {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: 50, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: 50, keyDown: false) {
+            down.flags = .maskAlternate
+            up.flags = .maskAlternate
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+        ToastHUD.shared.show("✨ 豆包智能整理")
+        webServer.broadcastSSE(["type": "action", "text": "触发 豆包智能整理 (Option+~)"])
+    }
+
+    func sendCmdKey(keyCode: CGKeyCode) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    func sendPlainKey(keyCode: CGKeyCode) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    func sendClearInput() {
+        sendCmdKey(keyCode: 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { self.sendPlainKey(keyCode: 51) }
+        ToastHUD.shared.show("🗑 已清空输入框")
+        webServer.broadcastSSE(["type": "action", "text": "触发 清空输入框 (⌘A+退格)"])
+    }
+
+    func triggerShowDesktop() {
+        typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Int32
+        if let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+           let sym = dlsym(handle, "CoreDockSendNotification") {
+            let fn = unsafeBitCast(sym, to: CoreDockSendNotificationFn.self)
+            _ = fn("com.apple.showdesktop.awake" as CFString, nil)
+        }
+        ToastHUD.shared.show("🖥 显示桌面")
+        webServer.broadcastSSE(["type": "action", "text": "触发 显示桌面 (CoreDock)"])
+    }
+
+    func sendTabEnter() {
+        sendPlainKey(keyCode: 48) // Tab
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            self.sendPlainKey(keyCode: 36) // Return
+        }
+        ToastHUD.shared.show("✓ 采纳提示并发送")
+        webServer.broadcastSSE(["type": "action", "text": "触发 采纳自动提示并发送 (Tab+Enter)"])
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = MiRemoteApp()
+app.delegate = delegate
+app.run()

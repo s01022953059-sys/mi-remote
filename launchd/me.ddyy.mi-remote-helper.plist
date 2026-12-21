@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>me.ddyy.mi-remote-helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/MiRemoteHelper.app/Contents/MacOS/MiRemoteHelper</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/baggio/Projects/mi-remote/helper.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/baggio/Projects/mi-remote/helper.log</string>
+</dict>
+</plist>
