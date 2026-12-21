@@ -277,6 +277,14 @@ class LocalWebServer {
             return
         }
 
+        if method == "GET" && path == "/api/debug-focus" {
+            DispatchQueue.main.async {
+                let data = (try? JSONSerialization.data(withJSONObject: ctrl.debugFocusDict())) ?? Data("{}".utf8)
+                self.sendResponse(conn, body: data)
+            }
+            return
+        }
+
         if method == "POST" && path == "/api/mode" {
             if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                let mode = obj["mode"] as? String {
@@ -359,6 +367,8 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var pasteWatchTimer: Timer?
     var pasteWatchBaselineCC: Int = 0
     var pasteWatchDeadline: Date?
+    var cachedTextAreaByBundle: [String: AXUIElement] = [:]
+    var cachedTextAreaCenterByBundle: [String: CGPoint] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -633,6 +643,21 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             "buttonLabel": matched?.label ?? "",
             "action": matched?.action ?? ""
         ])
+
+        // Directly trigger auto-focus / clipboard fallback watcher when physical Xiaomi Voice button is pressed/released
+        if mode == "active", let action = matched?.action,
+           (action == "doubao_ropt" || action == "doubao_fn") {
+            if intVal != 0 {
+                DispatchQueue.main.async {
+                    self.cancelPasteWatcher()
+                    self.ensureAgentInputFocused()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.startClipboardFallbackWatcher()
+                }
+            }
+        }
 
         // Directly execute actions for non-standard Keyboard usages > 0xE7 (e.g. Xiaomi Back 0x7000000F1)
         if mode == "active", intVal != 0, page == 0x07, usage > 0xE7, let action = matched?.action {
@@ -920,7 +945,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         // Ask Electron/Chromium apps to expose accessibility tree
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-        // 1. If already focused on an editable text input (AXTextArea / AXTextField / contenteditable), do nothing
+        // 1. If already focused on an editable text input, cache it for future refocus and do nothing
         var focusedObj: AnyObject?
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
            let el = focusedObj {
@@ -930,11 +955,25 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             var valSettable: DarwinBoolean = false
             AXUIElementIsAttributeSettable(axEl, kAXValueAttribute as CFString, &valSettable)
             if role == kAXTextAreaRole as String || role == kAXTextFieldRole as String || valSettable.boolValue {
+                cacheTextArea(bid: bid, el: axEl)
                 return
             }
         }
 
-        // 2. Try to find the bottom-most AXTextArea in the focused window and focus it directly
+        // 2. Try cached AXTextArea for this Agent first (instant & 100% exact)
+        if let cached = cachedTextAreaByBundle[bid] {
+            if AXUIElementSetAttributeValue(cached, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (缓存AX) → \(front.localizedName ?? bid)"])
+                return
+            }
+            if let center = cachedTextAreaCenterByBundle[bid] {
+                clickAndRestoreCursor(at: center)
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (缓存坐标) → \(front.localizedName ?? bid)"])
+                return
+            }
+        }
+
+        // 3. Try to find the bottom-most AXTextArea in the focused window and focus it directly
         var winObj: AnyObject?
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
               let winRaw = winObj else {
@@ -942,15 +981,20 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         }
         let axWin = winRaw as! AXUIElement
 
-        if let bestTextArea = findBottomTextArea(root: axWin, maxDepth: 12) {
-            let r = AXUIElementSetAttributeValue(bestTextArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            if r == .success {
+        if let bestTextArea = findBottomTextArea(root: axWin, maxDepth: 25) {
+            cacheTextArea(bid: bid, el: bestTextArea)
+            if AXUIElementSetAttributeValue(bestTextArea, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
                 webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (AX) → \(front.localizedName ?? bid)"])
+                return
+            }
+            if let center = cachedTextAreaCenterByBundle[bid] {
+                clickAndRestoreCursor(at: center)
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (AX坐标) → \(front.localizedName ?? bid)"])
                 return
             }
         }
 
-        // 3. Fallback: click the text input area above the bottom toolbar (~92px from bottom) and restore cursor
+        // 4. Last-resort fallback: click bottom-center input area (~92px above bottom) and restore cursor
         var posVal: AnyObject?
         var sizeVal: AnyObject?
         if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posVal) == .success,
@@ -960,19 +1004,39 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
                AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
                sz.width > 240, sz.height > 240 {
-                let savedPt = CGEvent(source: nil)?.location
-                let targetPt = CGPoint(x: pos.x + sz.width * 0.52, y: pos.y + sz.height - 92)
-                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: targetPt, mouseButton: .left),
-                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                }
-                if let saved = savedPt,
-                   let restore = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
-                    restore.post(tap: .cghidEventTap)
-                }
-                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (点击输入区) → \(front.localizedName ?? bid)"])
+                let targetPt = CGPoint(x: pos.x + sz.width * 0.55, y: pos.y + sz.height - 92)
+                clickAndRestoreCursor(at: targetPt)
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (底栏坐标) → \(front.localizedName ?? bid)"])
             }
+        }
+    }
+
+    func cacheTextArea(bid: String, el: AXUIElement) {
+        cachedTextAreaByBundle[bid] = el
+        var posVal: AnyObject?
+        var sizeVal: AnyObject?
+        if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+           AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success {
+            var pos = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+               AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+               sz.width > 40, sz.height > 16 {
+                cachedTextAreaCenterByBundle[bid] = CGPoint(x: pos.x + sz.width * 0.5, y: pos.y + sz.height * 0.5)
+            }
+        }
+    }
+
+    func clickAndRestoreCursor(at targetPt: CGPoint) {
+        let savedPt = CGEvent(source: nil)?.location
+        if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: targetPt, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+        if let saved = savedPt,
+           let restore = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
+            restore.post(tap: .cghidEventTap)
         }
     }
 
@@ -1023,7 +1087,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         var visited = 0
 
         func dfs(_ el: AXUIElement, _ depth: Int) {
-            if depth > maxDepth || visited > 400 { return }
+            if depth > maxDepth || visited > 2500 { return }
             visited += 1
             var roleObj: AnyObject?
             if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj) == .success,
@@ -1052,6 +1116,54 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
 
         dfs(root, 0)
         return best
+    }
+
+    func debugFocusDict() -> [String: Any] {
+        var out: [String: Any] = [:]
+        guard let front = NSWorkspace.shared.frontmostApplication else { return ["error": "no front"] }
+        out["front"] = front.bundleIdentifier ?? ""
+        let axApp = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var focusedObj: AnyObject?
+        let r1 = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj)
+        out["focusedErr"] = r1.rawValue
+        if r1 == .success, let el = focusedObj {
+            let axEl = el as! AXUIElement
+            var roleObj: AnyObject?
+            AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj)
+            out["focusedRole"] = roleObj as? String ?? "nil"
+            var valSettable: DarwinBoolean = false
+            AXUIElementIsAttributeSettable(axEl, kAXValueAttribute as CFString, &valSettable)
+            out["focusedValSettable"] = valSettable.boolValue
+        }
+
+        var winObj: AnyObject?
+        let r2 = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj)
+        out["winErr"] = r2.rawValue
+        if r2 == .success, let winRaw = winObj {
+            let axWin = winRaw as! AXUIElement
+            var posVal: AnyObject?
+            var sizeVal: AnyObject?
+            if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posVal) == .success,
+               AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success {
+                var pos = CGPoint.zero
+                var sz = CGSize.zero
+                AXValueGetValue(posVal as! AXValue, .cgPoint, &pos)
+                AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
+                out["winFrame"] = ["x": pos.x, "y": pos.y, "w": sz.width, "h": sz.height]
+            }
+            if let best = findBottomTextArea(root: axWin, maxDepth: 12) {
+                var bp: AnyObject?
+                var pt = CGPoint.zero
+                AXUIElementCopyAttributeValue(best, kAXPositionAttribute as CFString, &bp)
+                if let bp = bp { AXValueGetValue(bp as! AXValue, .cgPoint, &pt) }
+                out["bestTextArea"] = ["x": pt.x, "y": pt.y]
+            } else {
+                out["bestTextArea"] = "nil"
+            }
+        }
+        return out
     }
 
     func sendTabEnter() {
