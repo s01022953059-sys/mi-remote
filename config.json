@@ -75,13 +75,13 @@
       "label" : "菜单键"
     },
     {
-      "action" : "vol_up",
+      "action" : "thread_prev",
       "hidSrc" : "0x700000080",
       "id" : "vol_up",
       "label" : "音量 +"
     },
     {
-      "action" : "vol_down",
+      "action" : "thread_next",
       "hidSrc" : "0x700000081",
       "id" : "vol_down",
       "label" : "音量 −"

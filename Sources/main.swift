@@ -530,18 +530,19 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
                 pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x700000000])
             case "keep":
                 break
-            default:
-                // Keys above 0x7000000E7 (e.g. Xiaomi Back 0x7000000F1) are dropped by AppleUserHIDEventDriver,
-                // so we handle them directly in onInputValue instead of consuming an F-key slot.
-                if src > 0x7000000E7 && src < 0x800000000 {
-                    break
-                }
-                // CGEventTap-handled action -> assign a unique F-key slot
+            case "mouse_up", "mouse_down", "mouse_left", "mouse_right", "left_click":
+                // Hold-sensitive mouse actions use F13..F17 via CGEventTap
                 if slotIdx < fkeySlots.count {
                     let slot = fkeySlots[slotIdx]
                     slotIdx += 1
                     pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": slot.hidDst])
                     tapMap[slot.keyCode] = b.action
+                }
+            default:
+                // All one-shot actions (show_desktop, thread_prev/next, tab_enter, agent_next/prev, clear_input, etc.)
+                // are executed directly in onInputValue; swallow raw key via hidutil (for usages <= 0xE7).
+                if src <= 0x7000000E7 {
+                    pairs.append(["HIDKeyboardModifierMappingSrc": src, "HIDKeyboardModifierMappingDst": 0x700000000])
                 }
             }
         }
@@ -659,10 +660,17 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Directly execute actions for non-standard Keyboard usages > 0xE7 (e.g. Xiaomi Back 0x7000000F1)
-        if mode == "active", intVal != 0, page == 0x07, usage > 0xE7, let action = matched?.action {
-            DispatchQueue.main.async {
-                self.executeDirectAction(action)
+        // Directly execute all one-shot actions from raw IOHIDManager (zero F-key slot limit, zero macOS swallow)
+        if mode == "active", intVal != 0, let action = matched?.action {
+            switch action {
+            case "clear_input", "undo", "tab_enter", "doubao_polish",
+                 "agent_next", "agent_prev", "show_desktop",
+                 "thread_prev", "thread_next":
+                DispatchQueue.main.async {
+                    self.executeDirectAction(action)
+                }
+            default:
+                break
             }
         }
     }
@@ -679,6 +687,8 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         case "agent_next":    switchAgent(delta: 1)
         case "agent_prev":    switchAgent(delta: -1)
         case "show_desktop":  triggerShowDesktop()
+        case "thread_prev":   switchThread(next: false)
+        case "thread_next":   switchThread(next: true)
         default: break
         }
     }
@@ -930,6 +940,27 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         }
         ToastHUD.shared.show("🖥 显示桌面")
         webServer.broadcastSSE(["type": "action", "text": "触发 显示桌面 (CoreDock)"])
+    }
+
+    func switchThread(next: Bool) {
+        // Token4Me (T3) & Antigravity/browsers: Cmd+Shift+[ (33) / Cmd+Shift+] (30)
+        // Codex (com.openai.codex): Cmd+Option+[ (33) / Cmd+Option+] (30)
+        let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let keyCode: CGKeyCode = next ? 30 : 33
+        let flags: CGEventFlags = (frontBid == "com.openai.codex")
+            ? [.maskCommand, .maskAlternate]
+            : [.maskCommand, .maskShift]
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+            down.flags = flags
+            up.flags = flags
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+        let label = next ? "⬇️ 下一个对话" : "⬆️ 上一个对话"
+        ToastHUD.shared.show(label)
+        webServer.broadcastSSE(["type": "action", "text": "切换左边栏：\(label) (\(frontBid))"])
     }
 
     // MARK: - Auto-focus Agent Chat Input on Fn Press
