@@ -30,5 +30,12 @@ PLIST
 swiftc -O "$ROOT/Sources/main.swift" -o "$APP/Contents/MacOS/MiRemoteHelper" \
   -framework Cocoa -framework IOKit -framework ApplicationServices -framework Network
 
-codesign --force --deep --sign - "$APP"
-echo "Built and signed: $APP"
+CERT_NAME="MiRemoteHelper Local Sign"
+if security find-identity -v -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -q "$CERT_NAME"; then
+  codesign --force --deep --sign "$CERT_NAME" "$APP"
+  echo "Built and signed with fixed cert ($CERT_NAME): $APP"
+else
+  codesign --force --deep --sign - "$APP"
+  echo "Built and ad-hoc signed: $APP"
+fi
+codesign --verify --deep --strict "$APP"

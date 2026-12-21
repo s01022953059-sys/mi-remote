@@ -1,8 +1,9 @@
 # 小米蓝牙语音遥控器 · Mac AI 语音遥控器（MiRemoteHelper）
 
 - **设备**：小米蓝牙语音遥控器（`VID 0x2717 / PID 0x32b8`）
-- **安装路径**：`/Applications/MiRemoteHelper.app`
+- **安装路径**：`/Applications/MiRemoteHelper.app`（使用本机固定证书 `MiRemoteHelper Local Sign` 签名，后续重编升级无需重复授权 TCC）
 - **开机自启**：`~/Library/LaunchAgents/me.ddyy.mi-remote-helper.plist`（`RunAtLoad + KeepAlive`）
+- **自动回焦**：前台为 T3 / Codex / Antigravity 时按下 `Fn` 自动检查并拉回底部输入框焦点（解决手机 UU远程 划屏失焦问题）
 - **配置文件**：`/Users/baggio/Projects/mi-remote/config.json`
 - **网页控制台**：`http://127.0.0.1:18799/`（也可点顶部菜单栏 `🎮 → 打开网页控制台…`）
 
