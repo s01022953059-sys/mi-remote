@@ -369,6 +369,8 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var pasteWatchDeadline: Date?
     var cachedTextAreaByBundle: [String: AXUIElement] = [:]
     var cachedTextAreaCenterByBundle: [String: CGPoint] = [:]
+    var desktopHiddenApps: [pid_t] = []
+    var desktopPrevFrontApp: pid_t?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -932,14 +934,39 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     }
 
     func triggerShowDesktop() {
-        typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Int32
-        if let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
-           let sym = dlsym(handle, "CoreDockSendNotification") {
-            let fn = unsafeBitCast(sym, to: CoreDockSendNotificationFn.self)
-            _ = fn("com.apple.showdesktop.awake" as CFString, nil)
+        let regularApps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.bundleIdentifier != "com.apple.finder"
         }
-        ToastHUD.shared.show("🖥 显示桌面")
-        webServer.broadcastSSE(["type": "action", "text": "触发 显示桌面 (CoreDock)"])
+        let currentlyVisible = regularApps.filter { !$0.isHidden }
+
+        if currentlyVisible.isEmpty && !desktopHiddenApps.isEmpty {
+            // Restore previously hidden apps
+            for pid in desktopHiddenApps {
+                if let app = NSRunningApplication(processIdentifier: pid) {
+                    app.unhide()
+                }
+            }
+            if let prevPid = desktopPrevFrontApp,
+               let prevApp = NSRunningApplication(processIdentifier: prevPid) {
+                prevApp.activate(options: [.activateAllWindows])
+            }
+            desktopHiddenApps = []
+            desktopPrevFrontApp = nil
+            ToastHUD.shared.show("↩️ 恢复窗口")
+            webServer.broadcastSSE(["type": "action", "text": "触发 恢复窗口"])
+        } else {
+            // Hide all regular apps and focus Finder desktop
+            desktopPrevFrontApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            desktopHiddenApps = currentlyVisible.map { $0.processIdentifier }
+            for app in currentlyVisible {
+                app.hide()
+            }
+            if let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
+                finder.activate(options: [])
+            }
+            ToastHUD.shared.show("🖥 返回桌面")
+            webServer.broadcastSSE(["type": "action", "text": "触发 返回桌面 (隐藏 \(currentlyVisible.count) 个窗口)"])
+        }
     }
 
     func switchThread(next: Bool) {
