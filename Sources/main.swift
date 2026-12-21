@@ -354,6 +354,9 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var lastAgentIndex: Int = -1
     var permPollTimer: Timer?
     var lastFnDown: Bool = false
+    var pasteWatchTimer: Timer?
+    var pasteWatchBaselineCC: Int = 0
+    var pasteWatchDeadline: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -688,8 +691,17 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             let fnNow = event.flags.contains(.maskSecondaryFn)
             if fnNow && !lastFnDown {
                 DispatchQueue.main.async {
+                    self.cancelPasteWatcher()
                     self.ensureAgentInputFocused()
                 }
+            } else if !fnNow && lastFnDown {
+                DispatchQueue.main.async {
+                    self.startClipboardFallbackWatcher()
+                }
+            }
+            // Cancel watcher if user presses Cmd (e.g. manual Cmd+C / Cmd+V)
+            if event.flags.contains(.maskCommand) {
+                DispatchQueue.main.async { self.cancelPasteWatcher() }
             }
             lastFnDown = fnNow
             return Unmanaged.passUnretained(event)
@@ -897,36 +909,52 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         }
         let axWin = winRaw as! AXUIElement
 
-        if let bestTextArea = findBottomTextArea(root: axWin, maxDepth: 10) {
+        if let bestTextArea = findBottomTextArea(root: axWin, maxDepth: 12) {
             let r = AXUIElementSetAttributeValue(bestTextArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             if r == .success {
                 webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (AX) → \(front.localizedName ?? bid)"])
                 return
             }
         }
+    }
 
-        // 3. Fallback: click the bottom-center composer area of the frontmost Agent window and restore cursor
-        var posVal: AnyObject?
-        var sizeVal: AnyObject?
-        if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posVal) == .success,
-           AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success {
-            var pos = CGPoint.zero
-            var sz = CGSize.zero
-            if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
-               AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
-               sz.width > 200, sz.height > 200 {
-                let savedPt = CGEvent(source: nil)?.location
-                let targetPt = CGPoint(x: pos.x + sz.width * 0.52, y: pos.y + sz.height - 64)
-                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: targetPt, mouseButton: .left),
-                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
+    // MARK: - Auto-paste when DoubaoIme falls back to clipboard after Fn release
+
+    func cancelPasteWatcher() {
+        pasteWatchTimer?.invalidate()
+        pasteWatchTimer = nil
+        pasteWatchDeadline = nil
+    }
+
+    func startClipboardFallbackWatcher() {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let bid = front.bundleIdentifier,
+              config.agents.contains(where: { $0.bundleId == bid }) else {
+            return
+        }
+        cancelPasteWatcher()
+        pasteWatchBaselineCC = NSPasteboard.general.changeCount
+        pasteWatchDeadline = Date().addingTimeInterval(3.5)
+
+        pasteWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if let deadline = self.pasteWatchDeadline, Date() > deadline {
+                self.cancelPasteWatcher()
+                return
+            }
+            let cc = NSPasteboard.general.changeCount
+            if cc != self.pasteWatchBaselineCC {
+                self.cancelPasteWatcher()
+                guard let str = NSPasteboard.general.string(forType: .string),
+                      !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return
                 }
-                if let saved = savedPt,
-                   let restore = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
-                    restore.post(tap: .cghidEventTap)
+                self.ensureAgentInputFocused()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                    self.sendCmdKey(keyCode: 9) // Cmd+V
+                    ToastHUD.shared.show("📋 已自动粘贴语音文字")
+                    self.webServer.broadcastSSE(["type": "action", "text": "检测到豆包回退剪贴板，已自动 ⌘V 粘贴"])
                 }
-                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (点击底栏) → \(front.localizedName ?? bid)"])
             }
         }
     }
