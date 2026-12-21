@@ -920,15 +920,16 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         // Ask Electron/Chromium apps to expose accessibility tree
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-        // 1. If already focused on a text input, do nothing
+        // 1. If already focused on an editable text input (AXTextArea / AXTextField / contenteditable), do nothing
         var focusedObj: AnyObject?
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
            let el = focusedObj {
             let axEl = el as! AXUIElement
             var roleObj: AnyObject?
-            if AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj) == .success,
-               let role = roleObj as? String,
-               (role == kAXTextAreaRole as String || role == kAXTextFieldRole as String) {
+            let role = (AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj) == .success) ? (roleObj as? String ?? "") : ""
+            var valSettable: DarwinBoolean = false
+            AXUIElementIsAttributeSettable(axEl, kAXValueAttribute as CFString, &valSettable)
+            if role == kAXTextAreaRole as String || role == kAXTextFieldRole as String || valSettable.boolValue {
                 return
             }
         }
@@ -946,6 +947,31 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             if r == .success {
                 webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (AX) → \(front.localizedName ?? bid)"])
                 return
+            }
+        }
+
+        // 3. Fallback: click the text input area above the bottom toolbar (~92px from bottom) and restore cursor
+        var posVal: AnyObject?
+        var sizeVal: AnyObject?
+        if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posVal) == .success,
+           AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success {
+            var pos = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+               AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+               sz.width > 240, sz.height > 240 {
+                let savedPt = CGEvent(source: nil)?.location
+                let targetPt = CGPoint(x: pos.x + sz.width * 0.52, y: pos.y + sz.height - 92)
+                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: targetPt, mouseButton: .left),
+                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
+                if let saved = savedPt,
+                   let restore = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
+                    restore.post(tap: .cghidEventTap)
+                }
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (点击输入区) → \(front.localizedName ?? bid)"])
             }
         }
     }
