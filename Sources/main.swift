@@ -354,6 +354,8 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var lastAgentIndex: Int = -1
     var permPollTimer: Timer?
     var lastFnDown: Bool = false
+    var lastROptDown: Bool = false
+    var rOptUsedAsCombo: Bool = false
     var pasteWatchTimer: Timer?
     var pasteWatchBaselineCC: Int = 0
     var pasteWatchDeadline: Date?
@@ -688,6 +690,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         guard mode == "active" else { return Unmanaged.passUnretained(event) }
 
         if type == .flagsChanged {
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             let fnNow = event.flags.contains(.maskSecondaryFn)
             if fnNow && !lastFnDown {
                 DispatchQueue.main.async {
@@ -699,12 +702,41 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
                     self.startClipboardFallbackWatcher()
                 }
             }
+
+            // Also support DoubaoIme tap-to-toggle Right Option (keyCode 61)
+            if keyCode == 61 {
+                let optNow = event.flags.contains(.maskAlternate)
+                let cleanMods = !event.flags.contains(.maskCommand)
+                             && !event.flags.contains(.maskControl)
+                             && !event.flags.contains(.maskShift)
+                if optNow && !lastROptDown && cleanMods {
+                    rOptUsedAsCombo = false
+                    DispatchQueue.main.async {
+                        self.cancelPasteWatcher()
+                        self.ensureAgentInputFocused()
+                    }
+                } else if !optNow && lastROptDown {
+                    let wasCombo = rOptUsedAsCombo
+                    rOptUsedAsCombo = false
+                    if !wasCombo {
+                        DispatchQueue.main.async {
+                            self.startClipboardFallbackWatcher()
+                        }
+                    }
+                }
+                lastROptDown = optNow
+            }
+
             // Cancel watcher if user presses Cmd (e.g. manual Cmd+C / Cmd+V)
             if event.flags.contains(.maskCommand) {
                 DispatchQueue.main.async { self.cancelPasteWatcher() }
             }
             lastFnDown = fnNow
             return Unmanaged.passUnretained(event)
+        }
+
+        if lastROptDown && type == .keyDown {
+            rOptUsedAsCombo = true
         }
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)

@@ -21,7 +21,7 @@
       "label" : "电源键"
     },
     {
-      "action" : "doubao_fn",
+      "action" : "doubao_ropt",
       "hidSrc" : "0x70000003E",
       "id" : "voice",
       "label" : "语音键"
