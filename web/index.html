@@ -186,6 +186,7 @@
     <div class="title">🎮 小米蓝牙语音遥控器 · 实时控制台</div>
     <div class="badges">
       <div id="b-conn" class="badge"><span class="dot"></span>遥控器：检测中</div>
+      <div id="b-mic" class="badge"><span class="dot"></span>麦克风：检测中</div>
       <div id="b-in" class="badge warn" onclick="openPrivacy('input')"><span class="dot"></span>输入监控：检查中</div>
       <div id="b-ax" class="badge warn" onclick="openPrivacy('accessibility')"><span class="dot"></span>辅助功能：检查中</div>
     </div>
@@ -364,6 +365,13 @@ function render() {
     el.innerHTML = `<span class="dot"></span>${ok ? okText : warnText}`;
   };
   setBadge("b-conn", state.connected, "遥控器：已连接", "遥控器：未连接");
+  const micEl = document.getElementById("b-mic");
+  if (micEl) {
+    const micName = state.currentMic || "未知";
+    const locked = !!state.uuMicLocked;
+    micEl.className = "badge " + (locked ? "ok" : "");
+    micEl.innerHTML = `<span class="dot"></span>🎙 ${esc(micName)}${locked ? "（UU已锁定）" : ""}`;
+  }
   setBadge("b-in", state.inputMonitoring, "输入监控：已授权", "输入监控：未授权（点此打开设置）");
   setBadge("b-ax", state.accessibility, "辅助功能：已授权", "辅助功能：未授权（点此打开设置）");
 
@@ -540,6 +548,8 @@ es.onmessage = (e) => {
       state.inputMonitoring = msg.state.inputMonitoring;
       state.accessibility = msg.state.accessibility;
       state.mode = msg.state.mode;
+      state.currentMic = msg.state.currentMic;
+      state.uuMicLocked = msg.state.uuMicLocked;
     }
     render();
   } else if (msg.type === "key") {

@@ -28,7 +28,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 swiftc -O "$ROOT/Sources/main.swift" -o "$APP/Contents/MacOS/MiRemoteHelper" \
-  -framework Cocoa -framework IOKit -framework ApplicationServices -framework Network
+  -framework Cocoa -framework IOKit -framework ApplicationServices -framework Network -framework CoreAudio
 
 CERT_NAME="MiRemoteHelper Local Sign"
 if security find-identity -v -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -q "$CERT_NAME"; then

@@ -3,6 +3,7 @@ import IOKit
 import IOKit.hid
 import ApplicationServices
 import Network
+import CoreAudio
 
 // MARK: - Config Models
 
@@ -26,6 +27,7 @@ struct RemoteConfig: Codable {
     var mouseBaseSpeed: Double
     var mouseMaxSpeed: Double
     var mouseAccelPerSec: Double
+    var lockUURemoteMic: Bool?
 }
 
 func defaultConfig() -> RemoteConfig {
@@ -54,7 +56,8 @@ func defaultConfig() -> RemoteConfig {
         ],
         mouseBaseSpeed: 7.0,
         mouseMaxSpeed: 26.0,
-        mouseAccelPerSec: 32.0
+        mouseAccelPerSec: 32.0,
+        lockUURemoteMic: true
     )
 }
 
@@ -371,6 +374,8 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var cachedTextAreaCenterByBundle: [String: CGPoint] = [:]
     var desktopHiddenApps: [pid_t] = []
     var desktopPrevFrontApp: pid_t?
+    var prevNonUUMicId: AudioDeviceID?
+    var uuMicCurrentlyLocked: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -392,7 +397,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         applyModeSideEffects()
         setupWakeObserver()
 
-        // Poll permission changes every 2s so the webpage updates automatically after user checks the box
+        // Poll permission changes and enforce UURemote mic lock every 2s
         permPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.eventTap == nil && AXIsProcessTrusted() {
@@ -401,8 +406,10 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             if self.hidManager == nil && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted {
                 self.setupHIDManager()
             }
+            self.enforceUURemoteMicIfNeeded()
             self.webServer.broadcastSSE(["type": "state", "state": self.stateDict()])
         }
+        enforceUURemoteMicIfNeeded()
 
         if CommandLine.arguments.contains("--open-ui") {
             openWebUI()
@@ -448,6 +455,8 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             "inputMonitoring": IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
             "accessibility": AXIsProcessTrusted(),
             "mode": mode,
+            "currentMic": currentDefaultInputDeviceName(),
+            "uuMicLocked": uuMicCurrentlyLocked,
             "config": cfgObj
         ]
     }
@@ -1211,17 +1220,147 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
                 AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
                 out["winFrame"] = ["x": pos.x, "y": pos.y, "w": sz.width, "h": sz.height]
             }
-            if let best = findBottomTextArea(root: axWin, maxDepth: 12) {
-                var bp: AnyObject?
-                var pt = CGPoint.zero
-                AXUIElementCopyAttributeValue(best, kAXPositionAttribute as CFString, &bp)
-                if let bp = bp { AXValueGetValue(bp as! AXValue, .cgPoint, &pt) }
-                out["bestTextArea"] = ["x": pt.x, "y": pt.y]
-            } else {
-                out["bestTextArea"] = "nil"
-            }
+        if let best = findBottomTextArea(root: axWin, maxDepth: 12) {
+            var bp: AnyObject?
+            var pt = CGPoint.zero
+            AXUIElementCopyAttributeValue(best, kAXPositionAttribute as CFString, &bp)
+            if let bp = bp { AXValueGetValue(bp as! AXValue, .cgPoint, &pt) }
+            out["bestTextArea"] = ["x": pt.x, "y": pt.y]
+        } else {
+            out["bestTextArea"] = "nil"
+        }
         }
         return out
+    }
+
+    // MARK: - CoreAudio UURemote Virtual Microphone Lock
+
+    func getAudioDeviceName(_ deviceId: AudioDeviceID) -> String {
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceId, &addr, 0, nil, &size, &name)
+        if status == noErr, let cf = name?.takeUnretainedValue() {
+            return cf as String
+        }
+        return ""
+    }
+
+    func deviceHasInputChannels(_ deviceId: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceId, &addr, 0, nil, &size) == noErr, size > 0 else {
+            return false
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawPtr.deallocate() }
+        guard AudioObjectGetPropertyData(deviceId, &addr, 0, nil, &size, rawPtr) == noErr else {
+            return false
+        }
+        let bufList = UnsafeMutableAudioBufferListPointer(rawPtr.assumingMemoryBound(to: AudioBufferList.self))
+        var channels: UInt32 = 0
+        for b in bufList { channels += b.mNumberChannels }
+        return channels > 0
+    }
+
+    func getDefaultInputDeviceId() -> AudioDeviceID {
+        var defIn: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &defIn)
+        return defIn
+    }
+
+    func setDefaultInputDevice(_ deviceId: AudioDeviceID) -> Bool {
+        var id = deviceId
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, size, &id) == noErr
+    }
+
+    func currentDefaultInputDeviceName() -> String {
+        let id = getDefaultInputDeviceId()
+        return id == 0 ? "未知" : getAudioDeviceName(id)
+    }
+
+    func allInputDevices() -> [(id: AudioDeviceID, name: String)] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr, size > 0 else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+            return []
+        }
+        var result: [(AudioDeviceID, String)] = []
+        for id in ids where deviceHasInputChannels(id) {
+            result.append((id, getAudioDeviceName(id)))
+        }
+        return result
+    }
+
+    func enforceUURemoteMicIfNeeded() {
+        let enabled = config.lockUURemoteMic ?? true
+        guard enabled else {
+            uuMicCurrentlyLocked = false
+            return
+        }
+        let inputs = allInputDevices()
+        let curId = getDefaultInputDeviceId()
+        let uuMic = inputs.first { dev in
+            let n = dev.name.lowercased()
+            return n.contains("uu远程") || n.contains("uuremote")
+        }
+
+        if let uu = uuMic {
+            if curId != uu.id {
+                let curName = getAudioDeviceName(curId).lowercased()
+                if curId != 0 && !curName.contains("uu远程") && !curName.contains("uuremote") {
+                    prevNonUUMicId = curId
+                }
+                if setDefaultInputDevice(uu.id) {
+                    uuMicCurrentlyLocked = true
+                    ToastHUD.shared.show("🎙 已锁定 \(uu.name)")
+                    webServer.broadcastSSE(["type": "action", "text": "已自动锁定系统麦克风 → \(uu.name)"])
+                }
+            } else {
+                uuMicCurrentlyLocked = true
+            }
+        } else {
+            if uuMicCurrentlyLocked {
+                uuMicCurrentlyLocked = false
+                // Restore previous mic or MacBook built-in mic when UU disconnects
+                if let prev = prevNonUUMicId, inputs.contains(where: { $0.id == prev }) {
+                    _ = setDefaultInputDevice(prev)
+                    webServer.broadcastSSE(["type": "action", "text": "UU远程已断开，恢复麦克风 → \(getAudioDeviceName(prev))"])
+                } else if let builtin = inputs.first(where: { $0.name.contains("MacBook") || $0.name.contains("Built-in") }) {
+                    _ = setDefaultInputDevice(builtin.id)
+                    webServer.broadcastSSE(["type": "action", "text": "UU远程已断开，恢复本机麦克风 → \(builtin.name)"])
+                }
+            }
+        }
     }
 
     func sendTabEnter() {

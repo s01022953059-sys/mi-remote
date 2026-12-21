@@ -93,6 +93,7 @@
       "label" : "TV 键"
     }
   ],
+  "lockUURemoteMic" : true,
   "mouseAccelPerSec" : 12,
   "mouseBaseSpeed" : 2.2,
   "mouseMaxSpeed" : 27,
