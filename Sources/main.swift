@@ -353,6 +353,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var mouseTimer: Timer?
     var lastAgentIndex: Int = -1
     var permPollTimer: Timer?
+    var lastFnDown: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -655,7 +656,9 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     // MARK: - CGEventTap
 
     func setupEventTap() {
-        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let mask = (1 << CGEventType.keyDown.rawValue)
+                 | (1 << CGEventType.keyUp.rawValue)
+                 | (1 << CGEventType.flagsChanged.rawValue)
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -680,6 +683,17 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             return Unmanaged.passUnretained(event)
         }
         guard mode == "active" else { return Unmanaged.passUnretained(event) }
+
+        if type == .flagsChanged {
+            let fnNow = event.flags.contains(.maskSecondaryFn)
+            if fnNow && !lastFnDown {
+                DispatchQueue.main.async {
+                    self.ensureAgentInputFocused()
+                }
+            }
+            lastFnDown = fnNow
+            return Unmanaged.passUnretained(event)
+        }
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         guard let action = activeKeyCodeToAction[keyCode] else {
@@ -847,6 +861,111 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         }
         ToastHUD.shared.show("🖥 显示桌面")
         webServer.broadcastSSE(["type": "action", "text": "触发 显示桌面 (CoreDock)"])
+    }
+
+    // MARK: - Auto-focus Agent Chat Input on Fn Press
+
+    func ensureAgentInputFocused() {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let bid = front.bundleIdentifier,
+              config.agents.contains(where: { $0.bundleId == bid }) else {
+            return
+        }
+
+        let axApp = AXUIElementCreateApplication(front.processIdentifier)
+        // Ask Electron/Chromium apps to expose accessibility tree
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        // 1. If already focused on a text input, do nothing
+        var focusedObj: AnyObject?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+           let el = focusedObj {
+            let axEl = el as! AXUIElement
+            var roleObj: AnyObject?
+            if AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj) == .success,
+               let role = roleObj as? String,
+               (role == kAXTextAreaRole as String || role == kAXTextFieldRole as String) {
+                return
+            }
+        }
+
+        // 2. Try to find the bottom-most AXTextArea in the focused window and focus it directly
+        var winObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winRaw = winObj else {
+            return
+        }
+        let axWin = winRaw as! AXUIElement
+
+        if let bestTextArea = findBottomTextArea(root: axWin, maxDepth: 10) {
+            let r = AXUIElementSetAttributeValue(bestTextArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            if r == .success {
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (AX) → \(front.localizedName ?? bid)"])
+                return
+            }
+        }
+
+        // 3. Fallback: click the bottom-center composer area of the frontmost Agent window and restore cursor
+        var posVal: AnyObject?
+        var sizeVal: AnyObject?
+        if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posVal) == .success,
+           AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success {
+            var pos = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+               AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+               sz.width > 200, sz.height > 200 {
+                let savedPt = CGEvent(source: nil)?.location
+                let targetPt = CGPoint(x: pos.x + sz.width * 0.52, y: pos.y + sz.height - 64)
+                if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: targetPt, mouseButton: .left),
+                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
+                if let saved = savedPt,
+                   let restore = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
+                    restore.post(tap: .cghidEventTap)
+                }
+                webServer.broadcastSSE(["type": "action", "text": "自动回焦输入框 (点击底栏) → \(front.localizedName ?? bid)"])
+            }
+        }
+    }
+
+    func findBottomTextArea(root: AXUIElement, maxDepth: Int) -> AXUIElement? {
+        var best: AXUIElement?
+        var bestY: CGFloat = -1
+        var visited = 0
+
+        func dfs(_ el: AXUIElement, _ depth: Int) {
+            if depth > maxDepth || visited > 400 { return }
+            visited += 1
+            var roleObj: AnyObject?
+            if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj) == .success,
+               let role = roleObj as? String,
+               role == kAXTextAreaRole as String {
+                var posVal: AnyObject?
+                var pt = CGPoint.zero
+                if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+                   AXValueGetValue(posVal as! AXValue, .cgPoint, &pt) {
+                    if pt.y >= bestY {
+                        bestY = pt.y
+                        best = el
+                    }
+                } else if best == nil {
+                    best = el
+                }
+            }
+            var childrenObj: AnyObject?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenObj) == .success,
+               let children = childrenObj as? [AXUIElement] {
+                for c in children {
+                    dfs(c, depth + 1)
+                }
+            }
+        }
+
+        dfs(root, 0)
+        return best
     }
 
     func sendTabEnter() {
