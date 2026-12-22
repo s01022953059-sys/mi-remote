@@ -403,6 +403,9 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var volScrollTimer: Timer?
     var volScrollStart: Date?
     var volDidScroll: Bool = false
+    var holdTimersByAction: [String: Timer] = [:]
+    var holdFiredByAction: [String: Bool] = [:]
+    var lastActiveAgentBundleId: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -423,6 +426,23 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         setupMouseTimer()
         applyModeSideEffects()
         setupWakeObserver()
+
+        // Track last active Agent so screenshot-and-paste knows which Agent to return to
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bid = app.bundleIdentifier,
+                  self.config.agents.contains(where: { $0.bundleId == bid }) else { return }
+            self.lastActiveAgentBundleId = bid
+        }
+        if let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           config.agents.contains(where: { $0.bundleId == frontBid }) {
+            lastActiveAgentBundleId = frontBid
+        }
 
         // Poll permission changes and enforce UURemote mic lock every 2s
         permPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -709,10 +729,20 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Short-press vs long-press for Menu (tab_enter -> long: screenshot & paste) and Back (clear_input -> long: paste)
+        if mode == "active", let action = matched?.action,
+           (action == "tab_enter" || action == "clear_input") {
+            let isDown = (intVal != 0)
+            DispatchQueue.main.async {
+                self.handleDualPressAction(action: action, isDown: isDown)
+            }
+            return
+        }
+
         // Directly execute all one-shot actions from raw IOHIDManager (zero F-key slot limit, zero macOS swallow)
         if mode == "active", intVal != 0, let action = matched?.action {
             switch action {
-            case "clear_input", "undo", "tab_enter", "doubao_polish",
+            case "undo", "doubao_polish",
                  "agent_next", "agent_prev", "show_desktop":
                 DispatchQueue.main.async {
                     self.executeDirectAction(action)
@@ -1084,6 +1114,100 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         volScrollStart = nil
         volHeldAction = nil
         volDidScroll = false
+    }
+
+    // MARK: - Dual Short/Long Press (Menu: Tab+Enter / Screenshot+Paste; Back: Clear / Paste)
+
+    func handleDualPressAction(action: String, isDown: Bool) {
+        if isDown {
+            if holdTimersByAction[action] != nil || holdFiredByAction[action] == true { return }
+            holdFiredByAction[action] = false
+            holdTimersByAction[action] = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
+                guard let self = self else { return }
+                self.holdTimersByAction[action] = nil
+                self.holdFiredByAction[action] = true
+                if action == "tab_enter" {
+                    self.captureScreenAndPaste()
+                } else if action == "clear_input" {
+                    self.pasteIntoCurrentInput()
+                }
+            }
+        } else {
+            let firedLong = holdFiredByAction[action] ?? false
+            holdTimersByAction[action]?.invalidate()
+            holdTimersByAction[action] = nil
+            holdFiredByAction[action] = false
+            if !firedLong {
+                if action == "tab_enter" {
+                    sendTabEnter()
+                } else if action == "clear_input" {
+                    sendClearInput()
+                }
+            }
+        }
+    }
+
+    func pasteIntoCurrentInput() {
+        ensureAgentInputFocused()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            self.sendCmdKey(keyCode: 9) // Cmd+V
+            ToastHUD.shared.show("📋 已粘贴到对话框")
+            self.webServer.broadcastSSE(["type": "action", "text": "长按返回键：单独粘贴 (⌘V)"])
+        }
+    }
+
+    func captureScreenAndPaste() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-c", "-x"]
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                DispatchQueue.main.async { ToastHUD.shared.show("❌ 截屏失败") }
+                return
+            }
+
+            DispatchQueue.main.async {
+                guard proc.terminationStatus == 0 else {
+                    ToastHUD.shared.show("⚠️ 截屏需要「录屏」权限")
+                    self.webServer.broadcastSSE(["type": "action", "text": "截屏失败 (exit=\(proc.terminationStatus))，请检查系统设置→录屏与系统录音"])
+                    return
+                }
+
+                let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                let isAlreadyAgent = self.config.agents.contains(where: { $0.bundleId == frontBid })
+
+                if isAlreadyAgent {
+                    self.ensureAgentInputFocused()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                        self.sendCmdKey(keyCode: 9) // Cmd+V
+                        ToastHUD.shared.show("📸 已截屏并粘贴")
+                        self.webServer.broadcastSSE(["type": "action", "text": "长按菜单键：截屏并直接粘贴到当前 Agent"])
+                    }
+                } else {
+                    let targetBid = self.lastActiveAgentBundleId ?? self.config.agents.first?.bundleId
+                    let targetName = self.config.agents.first(where: { $0.bundleId == targetBid })?.name ?? "Agent"
+                    if let bid = targetBid,
+                       let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bid }) {
+                        running.unhide()
+                        running.activate(options: [.activateAllWindows])
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            self.ensureAgentInputFocused()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                                self.sendCmdKey(keyCode: 9) // Cmd+V
+                                ToastHUD.shared.show("📸 已截屏并贴到 \(targetName)")
+                                self.webServer.broadcastSSE(["type": "action", "text": "长按菜单键：截屏并自动贴到 \(targetName)"])
+                            }
+                        }
+                    } else {
+                        ToastHUD.shared.show("📸 已截屏到剪贴板（切 Agent 后长按 < 粘贴）")
+                        self.webServer.broadcastSSE(["type": "action", "text": "长按菜单键：已截屏到剪贴板"])
+                    }
+                }
+            }
+        }
     }
 
     func ensureCursorInMainBody() {
