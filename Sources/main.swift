@@ -1003,10 +1003,12 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     }
 
     func sendClearInput() {
-        sendCmdKey(keyCode: 0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { self.sendPlainKey(keyCode: 51) }
+        sendCmdKey(keyCode: 0) // Cmd+A (select all text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { self.sendPlainKey(keyCode: 51) } // Delete text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { self.sendPlainKey(keyCode: 51) } // Delete trailing attachment chip if supported
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { self.sendPlainKey(keyCode: 51) } // Delete second attachment chip if any
         ToastHUD.shared.show("🗑 已清空输入框")
-        webServer.broadcastSSE(["type": "action", "text": "触发 清空输入框 (⌘A+退格)"])
+        webServer.broadcastSSE(["type": "action", "text": "触发 清空输入框 (⌘A+退格×3)"])
     }
 
     func triggerShowDesktop() {
