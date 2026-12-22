@@ -376,6 +376,11 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     var desktopPrevFrontApp: pid_t?
     var prevNonUUMicId: AudioDeviceID?
     var uuMicCurrentlyLocked: Bool = false
+    var volHeldAction: String?
+    var volHoldTimer: Timer?
+    var volScrollTimer: Timer?
+    var volScrollStart: Date?
+    var volDidScroll: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadConfig()
@@ -671,12 +676,22 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             }
         }
 
+        // Short-press vs long-press for thread_prev / thread_next (Vol+/Vol-):
+        // Short tap (<0.28s) = switch sidebar thread; Hold (>=0.28s) = smooth scroll chat body up/down
+        if mode == "active", let action = matched?.action,
+           (action == "thread_prev" || action == "thread_next") {
+            let isDown = (intVal != 0)
+            DispatchQueue.main.async {
+                self.handleThreadOrScrollButton(action: action, isDown: isDown)
+            }
+            return
+        }
+
         // Directly execute all one-shot actions from raw IOHIDManager (zero F-key slot limit, zero macOS swallow)
         if mode == "active", intVal != 0, let action = matched?.action {
             switch action {
             case "clear_input", "undo", "tab_enter", "doubao_polish",
-                 "agent_next", "agent_prev", "show_desktop",
-                 "thread_prev", "thread_next":
+                 "agent_next", "agent_prev", "show_desktop":
                 DispatchQueue.main.async {
                     self.executeDirectAction(action)
                 }
@@ -997,6 +1012,89 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         let label = next ? "⬇️ 下一个对话" : "⬆️ 上一个对话"
         ToastHUD.shared.show(label)
         webServer.broadcastSSE(["type": "action", "text": "切换左边栏：\(label) (\(frontBid))"])
+    }
+
+    // MARK: - Short-press Thread Switch / Long-press Body Scroll (Vol+ / Vol-)
+
+    func handleThreadOrScrollButton(action: String, isDown: Bool) {
+        if isDown {
+            // Ignore duplicate down if already holding same button
+            if volHeldAction == action { return }
+            stopVolScroll()
+            volHeldAction = action
+            volDidScroll = false
+            volHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+                self?.beginBodyScroll(action: action)
+            }
+        } else {
+            guard volHeldAction == action else { return }
+            let didScroll = volDidScroll
+            stopVolScroll()
+            if !didScroll {
+                switchThread(next: action == "thread_next")
+            }
+        }
+    }
+
+    func beginBodyScroll(action: String) {
+        guard volHeldAction == action else { return }
+        volDidScroll = true
+        volScrollStart = Date()
+        ensureCursorInMainBody()
+        let scrollUp = (action == "thread_prev")
+        webServer.broadcastSSE(["type": "action", "text": scrollUp ? "📜 长按向上翻动正文" : "📜 长按向下翻动正文"])
+        volScrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.volHeldAction == action else { return }
+            let elapsed = Date().timeIntervalSince(self.volScrollStart ?? Date())
+            let mag = Int32(min(38.0, 12.0 + elapsed * 24.0))
+            let delta: Int32 = scrollUp ? mag : -mag
+            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0) {
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    func stopVolScroll() {
+        volHoldTimer?.invalidate()
+        volHoldTimer = nil
+        volScrollTimer?.invalidate()
+        volScrollTimer = nil
+        volScrollStart = nil
+        volHeldAction = nil
+        volDidScroll = false
+    }
+
+    func ensureCursorInMainBody() {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let axApp = AXUIElementCreateApplication(front.processIdentifier)
+        var winObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winRaw = winObj else { return }
+        let axWin = winRaw as! AXUIElement
+        var posVal: AnyObject?
+        var sizeVal: AnyObject?
+        guard AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &sizeVal) == .success else { return }
+        var pos = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+              sz.width > 300, sz.height > 260 else { return }
+
+        // Main chat body zone: right of sidebar (~28%..88% width) and above input bar (~12%..76% height)
+        let bodyRect = CGRect(
+            x: pos.x + sz.width * 0.28,
+            y: pos.y + sz.height * 0.12,
+            width: sz.width * 0.60,
+            height: sz.height * 0.64
+        )
+        let cur = CGEvent(source: nil)?.location ?? .zero
+        if !bodyRect.contains(cur) {
+            let target = CGPoint(x: pos.x + sz.width * 0.55, y: pos.y + sz.height * 0.45)
+            if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
+                move.post(tap: .cghidEventTap)
+            }
+        }
     }
 
     // MARK: - Auto-focus Agent Chat Input on Fn Press
