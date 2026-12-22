@@ -74,9 +74,31 @@ let fkeySlots: [(hidDst: UInt64, keyCode: Int64)] = [
     (0x700000081, 122), // fallback unused slots if >8 tap actions
 ]
 
-let baseDir = "/Users/baggio/Projects/mi-remote"
+func resolveBaseDir() -> String {
+    if let env = ProcessInfo.processInfo.environment["MI_REMOTE_DIR"], !env.isEmpty {
+        return env
+    }
+    let home = NSHomeDirectory()
+    let devDir = "\(home)/Projects/mi-remote"
+    if FileManager.default.fileExists(atPath: "\(devDir)/config.json") {
+        return devDir
+    }
+    let appSupport = "\(home)/Library/Application Support/MiRemoteHelper"
+    try? FileManager.default.createDirectory(atPath: appSupport, withIntermediateDirectories: true)
+    return appSupport
+}
+
+let baseDir = resolveBaseDir()
 let configPath = "\(baseDir)/config.json"
-let webIndexPath = "\(baseDir)/web/index.html"
+let webIndexPath: String = {
+    let local = "\(baseDir)/web/index.html"
+    if FileManager.default.fileExists(atPath: local) { return local }
+    if let res = Bundle.main.resourcePath {
+        let bundled = "\(res)/web/index.html"
+        if FileManager.default.fileExists(atPath: bundled) { return bundled }
+    }
+    return local
+}()
 let serverPort: UInt16 = 18799
 
 func parseHex(_ s: String) -> UInt64? {

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="/Users/baggio/Projects/mi-remote"
-APP="/Applications/MiRemoteHelper.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+APP="${APP_PATH:-/Applications/MiRemoteHelper.app}"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
+cp -f "$ROOT/web/index.html" "$APP/Contents/Resources/web/index.html"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

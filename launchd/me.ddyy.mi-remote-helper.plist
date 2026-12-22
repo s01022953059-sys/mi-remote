@@ -13,8 +13,8 @@
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/Users/baggio/Projects/mi-remote/helper.log</string>
+    <string>/tmp/mi-remote-helper.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/baggio/Projects/mi-remote/helper.log</string>
+    <string>/tmp/mi-remote-helper.log</string>
 </dict>
 </plist>
