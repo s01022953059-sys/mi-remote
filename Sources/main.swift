@@ -1299,7 +1299,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
                 if action == "tab_enter" {
                     self.captureScreenAndPaste()
                 } else if action == "clear_input" {
-                    self.pasteIntoCurrentInput()
+                    self.sendClearInput()
                 }
             }
         } else {
@@ -1311,7 +1311,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
                 if action == "tab_enter" {
                     sendTabEnter()
                 } else if action == "clear_input" {
-                    sendClearInput()
+                    pasteIntoCurrentInput()
                 }
             }
         }
@@ -1322,7 +1322,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             self.sendCmdKey(keyCode: 9) // Cmd+V
             ToastHUD.shared.show("📋 已粘贴到对话框")
-            self.webServer.broadcastSSE(["type": "action", "text": "长按返回键：单独粘贴 (⌘V)"])
+            self.webServer.broadcastSSE(["type": "action", "text": "短按返回键：单独粘贴 (⌘V)"])
         }
     }
 
