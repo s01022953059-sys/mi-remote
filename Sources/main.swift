@@ -1027,6 +1027,31 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         let axApp = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
+        // Start from focused element (or cachedTextArea) and walk UP 6 parent levels to land directly on the composer container!
+        // This avoids wasting traversal budget on thousands of chat history nodes.
+        var rootEl: AXUIElement? = nil
+        var focusedObj: AnyObject?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+           let el = focusedObj {
+            var cur = el as! AXUIElement
+            for _ in 0..<6 {
+                var parentObj: AnyObject?
+                if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentObj) == .success,
+                   let p = parentObj {
+                    let pEl = p as! AXUIElement
+                    var roleObj: AnyObject?
+                    let pRole = (AXUIElementCopyAttributeValue(pEl, kAXRoleAttribute as CFString, &roleObj) == .success) ? (roleObj as? String ?? "") : ""
+                    if pRole == kAXWindowRole as String || pRole == "AXWebArea" {
+                        break
+                    }
+                    cur = pEl
+                } else {
+                    break
+                }
+            }
+            rootEl = cur
+        }
+
         var winObj: AnyObject?
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
               let winRaw = winObj else { return 0 }
@@ -1041,26 +1066,31 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         guard AXValueGetValue(wPosVal as! AXValue, .cgPoint, &wPos),
               AXValueGetValue(wSizeVal as! AXValue, .cgSize, &wSize) else { return 0 }
 
-        // Only inspect buttons inside the bottom composer region (never sidebar or message history)
-        let minY = wPos.y + wSize.height - 280
-        let minX = wPos.x + wSize.width * 0.20
+        let minY = wPos.y + wSize.height - 340
+        let minX = wPos.x + wSize.width * 0.18
+        let searchRoot = rootEl ?? axWin
 
         var targets: [AXUIElement] = []
         var visited = 0
 
-        func dfs(_ el: AXUIElement, _ depth: Int) {
-            if depth > 25 || visited > 2500 { return }
+        func dfs(_ el: AXUIElement, _ depth: Int, _ hasImageSibling: Bool) {
+            if depth > 14 || visited > 1200 { return }
             visited += 1
 
             var roleObj: AnyObject?
-            if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj) == .success,
-               let role = roleObj as? String,
-               role == kAXButtonRole as String {
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj) == .success) ? (roleObj as? String ?? "") : ""
+
+            if role == kAXButtonRole as String {
                 var posVal: AnyObject?
+                var sizeVal: AnyObject?
                 var pt = CGPoint.zero
-                if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
-                   AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
-                   pt.y >= minY && pt.x >= minX {
+                var sz = CGSize.zero
+                let hasPos = AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success
+                          && AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
+                let hasSz = AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success
+                          && AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
+
+                if hasPos && pt.y >= minY && pt.x >= minX {
                     var labels: [String] = []
                     for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute] {
                         var v: AnyObject?
@@ -1071,10 +1101,13 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
                     }
                     let joined = labels.joined(separator: " ").lowercased()
                     let isRemove = joined.contains("remove") || joined.contains("delete")
-                                || joined.contains("移除") || joined.contains("删除")
+                                || joined.contains("close") || joined.contains("clear")
+                                || joined.contains("移除") || joined.contains("删除") || joined.contains("关闭")
                     let isDangerous = joined.contains("thread") || joined.contains("conversation")
-                                   || joined.contains("对话") || joined.contains("会话")
-                    if isRemove && !isDangerous {
+                                   || joined.contains("window") || joined.contains("tab")
+                                   || joined.contains("对话") || joined.contains("会话") || joined.contains("窗口")
+                    let isThumbCloseBtn = hasImageSibling && hasSz && sz.width > 0 && sz.width <= 32 && sz.height > 0 && sz.height <= 32
+                    if (isRemove && !isDangerous) || isThumbCloseBtn {
                         targets.append(el)
                     }
                 }
@@ -1083,15 +1116,41 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
             var childrenObj: AnyObject?
             if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenObj) == .success,
                let children = childrenObj as? [AXUIElement] {
-                for c in children { dfs(c, depth + 1) }
+                var childHasImage = false
+                for c in children {
+                    var cr: AnyObject?
+                    if AXUIElementCopyAttributeValue(c, kAXRoleAttribute as CFString, &cr) == .success,
+                       let s = cr as? String, s == kAXImageRole as String {
+                        childHasImage = true
+                        break
+                    }
+                }
+                // Traverse in reverse order so bottom composer nodes are visited first
+                for c in children.reversed() {
+                    dfs(c, depth + 1, childHasImage)
+                }
             }
         }
 
-        dfs(axWin, 0)
+        dfs(searchRoot, 0, false)
         var count = 0
         for btn in targets {
             if AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
                 count += 1
+            } else {
+                // Fallback: click the button's center and restore cursor
+                var posVal: AnyObject?
+                var sizeVal: AnyObject?
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                if AXUIElementCopyAttributeValue(btn, kAXPositionAttribute as CFString, &posVal) == .success,
+                   AXUIElementCopyAttributeValue(btn, kAXSizeAttribute as CFString, &sizeVal) == .success,
+                   AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+                   AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+                   sz.width > 0, sz.height > 0 {
+                    clickAndRestoreCursor(at: CGPoint(x: pt.x + sz.width * 0.5, y: pt.y + sz.height * 0.5))
+                    count += 1
+                }
             }
         }
         return count
