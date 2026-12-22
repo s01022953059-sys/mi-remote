@@ -1005,10 +1005,96 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
     func sendClearInput() {
         sendCmdKey(keyCode: 0) // Cmd+A (select all text)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { self.sendPlainKey(keyCode: 51) } // Delete text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { self.sendPlainKey(keyCode: 51) } // Delete trailing attachment chip if supported
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { self.sendPlainKey(keyCode: 51) } // Delete second attachment chip if any
-        ToastHUD.shared.show("🗑 已清空输入框")
-        webServer.broadcastSSE(["type": "action", "text": "触发 清空输入框 (⌘A+退格×3)"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { self.sendPlainKey(keyCode: 51) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+            let removed = self.removeComposerAttachmentsViaAX()
+            if removed > 0 {
+                ToastHUD.shared.show("🗑 已清空文字与 \(removed) 个附件")
+                self.webServer.broadcastSSE(["type": "action", "text": "触发 清空输入框 + 移除 \(removed) 个附件 (AX)"])
+            } else {
+                ToastHUD.shared.show("🗑 已清空输入框")
+                self.webServer.broadcastSSE(["type": "action", "text": "触发 清空输入框 (⌘A+退格)"])
+            }
+        }
+    }
+
+    func removeComposerAttachmentsViaAX() -> Int {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let bid = front.bundleIdentifier,
+              config.agents.contains(where: { $0.bundleId == bid }) else {
+            return 0
+        }
+        let axApp = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var winObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winRaw = winObj else { return 0 }
+        let axWin = winRaw as! AXUIElement
+
+        var wPosVal: AnyObject?
+        var wSizeVal: AnyObject?
+        guard AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &wPosVal) == .success,
+              AXUIElementCopyAttributeValue(axWin, kAXSizeAttribute as CFString, &wSizeVal) == .success else { return 0 }
+        var wPos = CGPoint.zero
+        var wSize = CGSize.zero
+        guard AXValueGetValue(wPosVal as! AXValue, .cgPoint, &wPos),
+              AXValueGetValue(wSizeVal as! AXValue, .cgSize, &wSize) else { return 0 }
+
+        // Only inspect buttons inside the bottom composer region (never sidebar or message history)
+        let minY = wPos.y + wSize.height - 280
+        let minX = wPos.x + wSize.width * 0.20
+
+        var targets: [AXUIElement] = []
+        var visited = 0
+
+        func dfs(_ el: AXUIElement, _ depth: Int) {
+            if depth > 25 || visited > 2500 { return }
+            visited += 1
+
+            var roleObj: AnyObject?
+            if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj) == .success,
+               let role = roleObj as? String,
+               role == kAXButtonRole as String {
+                var posVal: AnyObject?
+                var pt = CGPoint.zero
+                if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+                   AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+                   pt.y >= minY && pt.x >= minX {
+                    var labels: [String] = []
+                    for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute] {
+                        var v: AnyObject?
+                        if AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success,
+                           let s = v as? String, !s.isEmpty {
+                            labels.append(s)
+                        }
+                    }
+                    let joined = labels.joined(separator: " ").lowercased()
+                    let isRemove = joined.contains("remove") || joined.contains("delete")
+                                || joined.contains("移除") || joined.contains("删除")
+                    let isDangerous = joined.contains("thread") || joined.contains("conversation")
+                                   || joined.contains("对话") || joined.contains("会话")
+                    if isRemove && !isDangerous {
+                        targets.append(el)
+                    }
+                }
+            }
+
+            var childrenObj: AnyObject?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenObj) == .success,
+               let children = childrenObj as? [AXUIElement] {
+                for c in children { dfs(c, depth + 1) }
+            }
+        }
+
+        dfs(axWin, 0)
+        var count = 0
+        for btn in targets {
+            if AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                count += 1
+            }
+        }
+        return count
     }
 
     func triggerShowDesktop() {
