@@ -310,6 +310,30 @@ class LocalWebServer {
             return
         }
 
+        if method == "GET" && path == "/api/debug-composer" {
+            DispatchQueue.main.async {
+                let data = (try? JSONSerialization.data(withJSONObject: ctrl.debugComposerNodes())) ?? Data("{}".utf8)
+                self.sendResponse(conn, body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/test-clear" {
+            DispatchQueue.main.async {
+                ctrl.sendClearInput()
+                self.sendResponse(conn, body: Data("{\"ok\":true}".utf8))
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/test-paste" {
+            DispatchQueue.main.async {
+                ctrl.pasteIntoCurrentInput()
+                self.sendResponse(conn, body: Data("{\"ok\":true}".utf8))
+            }
+            return
+        }
+
         if method == "POST" && path == "/api/mode" {
             if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                let mode = obj["mode"] as? String {
@@ -1027,14 +1051,13 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         let axApp = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-        // Start from focused element (or cachedTextArea) and walk UP 6 parent levels to land directly on the composer container!
-        // This avoids wasting traversal budget on thousands of chat history nodes.
+        // Start from focused element (or cachedTextArea) and walk UP 8 parent levels to include the attachment row above AXTextArea!
         var rootEl: AXUIElement? = nil
         var focusedObj: AnyObject?
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
            let el = focusedObj {
             var cur = el as! AXUIElement
-            for _ in 0..<6 {
+            for _ in 0..<8 {
                 var parentObj: AnyObject?
                 if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentObj) == .success,
                    let p = parentObj {
@@ -1066,7 +1089,7 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         guard AXValueGetValue(wPosVal as! AXValue, .cgPoint, &wPos),
               AXValueGetValue(wSizeVal as! AXValue, .cgSize, &wSize) else { return 0 }
 
-        let minY = wPos.y + wSize.height - 340
+        let minY = wPos.y + wSize.height - 460
         let minX = wPos.x + wSize.width * 0.18
         let searchRoot = rootEl ?? axWin
 
@@ -1622,6 +1645,62 @@ class MiRemoteApp: NSObject, NSApplicationDelegate {
         }
         }
         return out
+    }
+
+    func debugComposerNodes() -> [String: Any] {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return ["error": "no front"] }
+        let axApp = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var rootEl: AXUIElement? = nil
+        var parentChain: [String] = []
+        var focusedObj: AnyObject?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+           let el = focusedObj {
+            var cur = el as! AXUIElement
+            for i in 0..<8 {
+                var rObj: AnyObject?
+                let r = (AXUIElementCopyAttributeValue(cur, kAXRoleAttribute as CFString, &rObj) == .success) ? (rObj as? String ?? "") : ""
+                parentChain.append("\(i):\(r)")
+                var pObj: AnyObject?
+                if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pObj) == .success,
+                   let p = pObj {
+                    let pEl = p as! AXUIElement
+                    var prObj: AnyObject?
+                    let pr = (AXUIElementCopyAttributeValue(pEl, kAXRoleAttribute as CFString, &prObj) == .success) ? (prObj as? String ?? "") : ""
+                    if pr == kAXWindowRole as String || pr == "AXWebArea" { break }
+                    cur = pEl
+                } else { break }
+            }
+            rootEl = cur
+        }
+
+        var nodes: [[String: Any]] = []
+        var visited = 0
+        func walk(_ el: AXUIElement, _ depth: Int) {
+            if depth > 14 || visited > 600 { return }
+            visited += 1
+            var rObj: AnyObject?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &rObj) == .success) ? (rObj as? String ?? "") : ""
+            if role == kAXButtonRole as String || role == kAXImageRole as String || role == kAXTextAreaRole as String {
+                var dObj: AnyObject?; var tObj: AnyObject?; var hObj: AnyObject?
+                let desc = (AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute as CFString, &dObj) == .success) ? (dObj as? String ?? "") : ""
+                let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tObj) == .success) ? (tObj as? String ?? "") : ""
+                let help = (AXUIElementCopyAttributeValue(el, kAXHelpAttribute as CFString, &hObj) == .success) ? (hObj as? String ?? "") : ""
+                var pObj: AnyObject?; var sObj: AnyObject?
+                var pt = CGPoint.zero; var sz = CGSize.zero
+                if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pObj) == .success { AXValueGetValue(pObj as! AXValue, .cgPoint, &pt) }
+                if AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sObj) == .success { AXValueGetValue(sObj as! AXValue, .cgSize, &sz) }
+                nodes.append(["d": depth, "role": role, "desc": desc, "title": title, "help": help, "x": Int(pt.x), "y": Int(pt.y), "w": Int(sz.width), "h": Int(sz.height)])
+            }
+            var cObj: AnyObject?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cObj) == .success,
+               let cs = cObj as? [AXUIElement] {
+                for c in cs.reversed() { walk(c, depth + 1) }
+            }
+        }
+        if let root = rootEl { walk(root, 0) }
+        return ["front": front.bundleIdentifier ?? "", "parentChain": parentChain, "visited": visited, "nodes": nodes]
     }
 
     // MARK: - CoreAudio UURemote Virtual Microphone Lock
